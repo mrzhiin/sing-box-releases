@@ -19,7 +19,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  GO_VERSION: '1.26.8'
+  GO_VERSION: '1.26.11'
 
 jobs:
   resolve_source:
@@ -33,8 +33,8 @@ jobs:
         id: version
         run: |
           set -euo pipefail
-          if [[ ! "$INPUT_VERSION" =~ ^v[0-9][0-9A-Za-z.+-]*$ ]]; then
-            echo "invalid version: $INPUT_VERSION (expected a full tag, e.g. v1.14.1-reF1nd)" >&2
+          if [[ ! "$INPUT_VERSION" =~ ^v[0-9][0-9A-Za-z.-]{0,126}$ ]]; then
+            echo "invalid version: $INPUT_VERSION (expected a Docker-compatible tag of at most 128 characters, e.g. v1.14.1-reF1nd)" >&2
             exit 1
           fi
           echo "version=${INPUT_VERSION#v}" >> "$GITHUB_OUTPUT"
@@ -55,7 +55,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     needs: resolve_source
     strategy:
-      max-parallel: 13
+      fail-fast: false
       matrix:
         include:
           - platform: linux
@@ -202,6 +202,7 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
       - name: Checkout Cronet toolchain sources
+        id: cronet_source
         if: matrix.variant == 'glibc' || matrix.variant == 'musl'
         uses: actions/checkout@v7
         with:
@@ -224,16 +225,30 @@ jobs:
           rm -f naiveproxy/src/build/linux/sysroot_scripts/keyring.gpg
           GPG_TTY=/dev/null ./naiveproxy/src/build/linux/sysroot_scripts/generate_keyring.sh
 
+      - name: Cache Chromium toolchain
+        if: matrix.variant == 'glibc' || matrix.variant == 'musl'
+        uses: actions/cache@v6
+        with:
+          key: chromium-${{ matrix.os }}-${{ runner.arch }}-${{ matrix.goarch }}-${{ matrix.variant }}-${{ steps.cronet_source.outputs.commit }}
+          path: |
+            cronet-go/naiveproxy/src/third_party/llvm-build/
+            cronet-go/naiveproxy/src/gn/out/
+            cronet-go/naiveproxy/src/chrome/build/pgo_profiles/
+            cronet-go/naiveproxy/src/out/sysroot-build/*/*_staging
+            cronet-go/naiveproxy/src/out/sysroot-build/openwrt/
+
       - name: Download Chromium toolchain
         if: matrix.variant == 'glibc' || matrix.variant == 'musl'
         shell: bash
         working-directory: cronet-go
         run: |
           set -xeuo pipefail
-          if [[ "${{ matrix.variant }}" == "musl" ]]; then
-            go run ./cmd/build-naive --target=linux/${{ matrix.goarch }} --libc=musl download-toolchain
-          else
-            go run ./cmd/build-naive --target=linux/${{ matrix.goarch }} download-toolchain
+          if ! go run ./cmd/build-naive --target=linux/${{ matrix.goarch }} --libc=${{ matrix.variant }} download-toolchain 2>&1 | tee "$RUNNER_TEMP/toolchain.log"; then
+            {
+              echo '### Chromium toolchain download failed'
+              tail -40 "$RUNNER_TEMP/toolchain.log" | sed 's/^/    /'
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
           fi
 
       - name: Set Chromium toolchain environment
@@ -242,11 +257,7 @@ jobs:
         working-directory: cronet-go
         run: |
           set -xeuo pipefail
-          if [[ "${{ matrix.variant }}" == "musl" ]]; then
-            go run ./cmd/build-naive --target=linux/${{ matrix.goarch }} --libc=musl env >> "$GITHUB_ENV"
-          else
-            go run ./cmd/build-naive --target=linux/${{ matrix.goarch }} env >> "$GITHUB_ENV"
-          fi
+          go run ./cmd/build-naive --target=linux/${{ matrix.goarch }} --libc=${{ matrix.variant }} env >> "$GITHUB_ENV"
 
       - name: Compute build environment
         id: env
@@ -304,10 +315,11 @@ jobs:
           cd sing-box
           mkdir -p dist
           go build -v -trimpath -o "dist/${{ matrix.binary }}" \
-            -tags "${{ steps.env.outputs.tags }}" \
+            -tags "$BUILD_TAGS" \
             -ldflags "-X github.com/sagernet/sing-box/constant.Version=${{ needs.resolve_source.outputs.version }} ${LDFLAGS_SHARED} -s -w -buildid=" \
             ./cmd/sing-box
         env:
+          BUILD_TAGS: ${{ steps.env.outputs.tags }}
           LDFLAGS_SHARED: ${{ steps.env.outputs.ldflags }}
           CGO_ENABLED: ${{ matrix.cgo || '0' }}
           GOOS: ${{ matrix.platform }}
@@ -416,7 +428,7 @@ jobs:
           jq -n \
             --arg workflow '.github/workflows/build.yml' \
             --arg repository "${{ github.repository }}" \
-            --arg head_branch "${{ github.ref_name }}" \
+            --arg head_branch "$GITHUB_REF_NAME" \
             --arg head_sha "${{ github.sha }}" \
             --arg version "${{ needs.resolve_source.outputs.version }}" \
             --arg source_sha "${{ needs.resolve_source.outputs.source_sha }}" \

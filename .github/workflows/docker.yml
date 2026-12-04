@@ -12,9 +12,10 @@ on:
 
 concurrency:
   group: publish-docker
-  cancel-in-progress: false
+  queue: max
 
 permissions:
+  attestations: read
   contents: read
   packages: write
 
@@ -22,8 +23,8 @@ jobs:
   docker:
     name: Build and push multi-platform image
     if: >-
-      github.event_name == 'workflow_dispatch' ||
-      (github.event.release.prerelease == false && github.event.release.draft == false)
+      (github.event_name == 'workflow_dispatch' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) ||
+      (github.event_name == 'release' && github.event.release.prerelease == false && github.event.release.draft == false)
     runs-on: ubuntu-latest
     env:
       RELEASE_TAG: ${{ inputs.release_tag || github.event.release.tag_name }}
@@ -37,27 +38,33 @@ jobs:
         id: meta
         env:
           GH_TOKEN: ${{ github.token }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          RELEASE_QUERY: |
+            query($owner: String!, $repo: String!, $tag: String!) {
+              repository(owner: $owner, name: $repo) { release(tagName: $tag) { isDraft isPrerelease isLatest } }
+            }
         run: |
           set -euo pipefail
-          [[ "$RELEASE_TAG" =~ ^v[0-9A-Za-z][0-9A-Za-z.+-]*$ ]]
-          gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
-            --json isDraft,isPrerelease | jq -e '.isDraft == false and .isPrerelease == false' >/dev/null || {
-              echo 'Release must exist and be published as a stable release (not draft or pre-release)' >&2
-              exit 1
-            }
+          [[ "$RELEASE_TAG" =~ ^v[0-9][0-9A-Za-z.-]{0,126}$ ]]
+          is_latest=$(gh api graphql -F owner='{owner}' -F repo='{repo}' -f tag="$RELEASE_TAG" -f query="$RELEASE_QUERY" |
+            jq -er '.data.repository.release | select(.isDraft == false and .isPrerelease == false) | .isLatest | booleans | tostring') || {
+            echo 'Could not verify a published stable release' >&2
+            exit 1
+          }
           gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
             --pattern build-manifest.json --dir metadata
+          gh attestation verify metadata/build-manifest.json --repo "$GITHUB_REPOSITORY" \
+            --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/build.yml" --source-ref "refs/heads/$DEFAULT_BRANCH"
           jq -e --arg repository "$GITHUB_REPOSITORY" --arg tag "$RELEASE_TAG" '
             .schema_version == 2
             and .repository == $repository
             and .workflow == ".github/workflows/build.yml"
-            and (.version | test("^[0-9A-Za-z][0-9A-Za-z.+-]*$"))
             and ("v" + .version == $tag)
             and (.source_sha | test("^[0-9a-f]{40}$"))
             and (.artifacts | type == "array")
           ' metadata/build-manifest.json >/dev/null
-          [[ ${#RELEASE_TAG} -le 128 ]]
           {
+            echo "is_latest=$is_latest"
             echo "version=$(jq -r '.version' metadata/build-manifest.json)"
             echo "source_sha=$(jq -r '.source_sha' metadata/build-manifest.json)"
           } >> "$GITHUB_OUTPUT"
@@ -69,7 +76,7 @@ jobs:
           images: ghcr.io/${{ github.repository_owner }}/sing-box
           tags: |
             type=raw,value=${{ env.RELEASE_TAG }}
-            type=raw,value=latest
+            type=raw,value=latest,enable=${{ steps.meta.outputs.is_latest }}
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.version=${{ steps.meta.outputs.version }}

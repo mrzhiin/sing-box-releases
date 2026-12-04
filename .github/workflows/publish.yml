@@ -14,13 +14,13 @@ on:
 
 concurrency:
   group: publish-release
-  cancel-in-progress: false
+  queue: max
 
 jobs:
   publish:
     name: Publish build ${{ inputs.build_run_id || github.event.workflow_run.id }}
     if: >-
-      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'workflow_dispatch' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) ||
       (github.event.workflow_run.conclusion == 'success' &&
        github.event.workflow_run.event == 'workflow_dispatch' &&
        github.event.workflow_run.head_repository.full_name == github.repository &&
@@ -94,7 +94,7 @@ jobs:
               and .head_branch == $branch
               and .head_sha == $head_sha
               and .run_id == $run_id
-              and (.version | test("^[0-9A-Za-z][0-9A-Za-z.+-]*$"))
+              and (.version | test("\\A[0-9][0-9A-Za-z.-]{0,126}\\z"))
               and (.source_sha | test("^[0-9a-f]{40}$"))
               and (.built_at | type == "string" and length > 0)
               and (.artifacts | type == "array" and length > 0)
@@ -162,6 +162,20 @@ jobs:
             echo "| Build Run ID | [${BUILD_RUN_ID}](https://github.com/${GITHUB_REPOSITORY}/actions/runs/${BUILD_RUN_ID}) |"
             echo "| Publish Run ID | [${GITHUB_RUN_ID}](https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}) |"
           } > release-notes.md
+
+      - name: Protect published stable releases
+        uses: actions/github-script@v9
+        env:
+          RELEASE_TAG: v${{ steps.manifest.outputs.version }}
+        with:
+          script: |
+            const tag = process.env.RELEASE_TAG;
+            try {
+              const { data } = await github.rest.repos.getReleaseByTag({ ...context.repo, tag });
+              if (!data.draft && !data.prerelease) throw new Error(`Refusing to overwrite stable release ${tag}`);
+            } catch (error) {
+              if (error.status !== 404) throw error;
+            }
 
       - name: Create or update release
         uses: softprops/action-gh-release@v3
